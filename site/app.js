@@ -3,11 +3,11 @@ var $=function(i){return document.getElementById(i)};
 var S={lists:[{id:'l1',name:'Playlist 1',q:[],cur:-1}],active:'l1'};
 try{var s=JSON.parse(localStorage.getItem('occra_v1')||'null');if(s&&s.lists&&s.lists.length)S=s}catch(e){}
 S.lists.forEach(function(l){l.name=l.name.replace(/^Danh sách /,'Playlist ');l.q.forEach(function(it){if(it.title&&it.title.indexOf('Đang tải')===0)it.title='Loading title…'})});
-var shuffle=false,repeat=false,player=null,ready=false,dragFrom=-1,results=null;
+var shuffle=false,repeat=false,player=null,ready=false,dragFrom=-1,results=null,sessAdded=0;
 function save(){try{localStorage.setItem('occra_v1',JSON.stringify(S))}catch(e){}}
 function L(){return S.lists.filter(function(l){return l.id===S.active})[0]||S.lists[0]}
 function fmt(t){t=Math.floor(t||0);return Math.floor(t/60)+':'+('0'+t%60).slice(-2)}
-function msg(t){$('msg').textContent=t;if(t)setTimeout(function(){if($('msg').textContent===t)$('msg').textContent=''},4000)}
+function msg(t){$('msg').textContent=t;if(t&&vmode)toast(t);if(t)setTimeout(function(){if($('msg').textContent===t)$('msg').textContent=''},4000)}
 function fill(el,p){el.style.setProperty('--p',p+'%')}
 function parseId(s){var m=s.match(/(?:v=|youtu\.be\/|embed\/|shorts\/|live\/)([\w-]{11})/);if(m)return m[1];return /^[\w-]{11}$/.test(s)?s:null}
 function api(path,params){
@@ -52,46 +52,110 @@ function importMine(it,tok,acc){
     if(d.nextPageToken&&acc.length<300)importMine(it,d.nextPageToken,acc);
     else{
       var id='l'+Date.now();S.lists.push({id:id,name:it.title,q:[],cur:-1});S.active=id;results=null;if(ready)player.stopVideo();
-      addItems(acc);msg('Imported '+acc.length+' tracks into "'+it.title.slice(0,30)+'"');
+      var r=addItems(acc);msg('Imported '+r.added+(r.added===1?' track':' tracks')+' into "'+it.title.slice(0,30)+'"');
     }
   }).catch(function(){});
 }
 
 /* ---- adding ---- */
 function addItems(arr){
-  var l=L(),first=l.q.length;
-  arr.forEach(function(x){l.q.push(x)});
-  if(l.cur<0&&ready&&arr.length)play(first);
+  var l=L(),first=l.q.length,have={},added=0,skipped=0;
+  l.q.forEach(function(x){have[x.id]=1});
+  arr.forEach(function(x){if(have[x.id]){skipped++;return}have[x.id]=1;l.q.push(x);added++});
+  if(l.cur<0&&ready&&added)play(first);
   save();render();
+  return{added:added,skipped:skipped};
+}
+function noembedTitle(it){
+  function fail(){it.title='Untitled video';it.tmp=true;save();render()}
+  fetch('https://noembed.com/json?url='+encodeURIComponent('https://www.youtube.com/watch?v='+it.id)).then(function(r){return r.json()})
+    .then(function(d){if(d&&d.title){it.title=d.title;it.by=d.author_name||'';delete it.tmp;save();render()}else fail()}).catch(fail);
+}
+// Titles come from the Worker in one batched request (up to 50 ids); noembed is only the fallback.
+function resolveTitles(items){
+  items=items.filter(Boolean);if(!items.length)return;
+  if(API.indexOf('YOUR-WORKER')>-1){items.forEach(noembedTitle);return}
+  for(var i=0;i<items.length;i+=50)(function(chunk){
+    fetch(API+'/videos?ids='+chunk.map(function(x){return x.id}).join(',')).then(function(r){return r.json()}).then(function(d){
+      var map={},miss=[];(d.items||[]).forEach(function(x){map[x.id]=x});
+      chunk.forEach(function(it){var m=map[it.id];if(m){it.title=m.title;it.by=m.by;delete it.tmp}else miss.push(it)});
+      save();render();miss.forEach(noembedTitle);
+    }).catch(function(){chunk.forEach(noembedTitle)});
+  })(items.slice(i,i+50));
 }
 function addIds(ids){
-  var items=ids.map(function(id){
-    var it={id:id,title:'Loading title…',by:''};
-    fetch('https://noembed.com/json?url='+encodeURIComponent('https://www.youtube.com/watch?v='+id)).then(function(r){return r.json()})
-      .then(function(d){it.title=d.title||('Video '+id);it.by=d.author_name||'';save();render()}).catch(function(){it.title='Video '+id;render()});
-    return it});
+  var have={};L().q.forEach(function(x){have[x.id]=1});
+  var fresh=ids.filter(function(id,i){return !have[id]&&ids.indexOf(id)===i});
+  var items=fresh.map(function(id){return{id:id,title:'Loading title…',by:'',tmp:true}});
   addItems(items);
+  resolveTitles(items);
+  return{added:fresh.length,skipped:ids.length-fresh.length};
 }
 function importPlaylist(pid,tok,acc){
   acc=acc||[];msg('Importing playlist…');
   api('playlist',{id:pid,pageToken:tok}).then(function(d){
     d.items.forEach(function(x){acc.push(x)});
     if(d.next&&acc.length<300)importPlaylist(pid,d.next,acc);
-    else{addItems(acc);msg('Added '+acc.length+' tracks from playlist')}
+    else{var r=addItems(acc);msg('Added '+r.added+(r.added===1?' track':' tracks')+' from playlist'+(r.skipped?' ('+r.skipped+' already in this playlist)':''))}
   }).catch(function(){});
 }
 function search(qs){
   msg('Searching…');
-  api('search',{q:qs}).then(function(d){results=d.items;msg('');render()}).catch(function(){});
+  api('search',{q:qs}).then(function(d){results=d.items;sessAdded=0;msg('');render()}).catch(function(){});
+}
+var LINKRE=/(?:https?:\/\/)?(?:(?:www|m|music)\.)?(?:youtube\.com|youtu\.be)\/[^\s<>"']+/gi;
+function extractLinks(text){
+  var vids=[],pls=[],seen={};
+  (String(text||'').match(LINKRE)||[]).forEach(function(u){
+    var lm=u.match(/[?&]list=([\w-]+)/),id=parseId(u);
+    if(id){if(!seen[id]){seen[id]=1;vids.push(id)}}                       // a video link wins, even inside a playlist
+    else if(lm&&!/^(RD|LL|WL)/.test(lm[1])){if(!seen[lm[1]]){seen[lm[1]]=1;pls.push(lm[1])}}
+  });
+  return{vids:vids,pls:pls};
+}
+function reportAdd(r){
+  if(r.added)toast('Added '+r.added+(r.added===1?' track':' tracks')+(r.skipped?' ('+r.skipped+' already in this playlist)':''));
+  else toast(r.skipped===1?'Already in this playlist':'All '+r.skipped+' already in this playlist');
+}
+function ingest(text){
+  var lk=extractLinks(text);
+  if(!lk.vids.length&&!lk.pls.length){toast('No YouTube link found');return false}
+  results=null;
+  if(lk.vids.length)reportAdd(addIds(lk.vids));
+  lk.pls.forEach(function(pid){importPlaylist(pid)});
+  return true;
 }
 function submit(){
   hideSug();
   var v=$('url').value.trim();if(!v)return;
-  var lm=v.match(/[?&]list=([\w-]+)/);
-  if(lm&&!/^RD/.test(lm[1])){importPlaylist(lm[1]);$('url').value='';return}
+  var lk=extractLinks(v);
+  if(lk.vids.length||lk.pls.length){ingest(v);$('url').value='';return}
   var toks=v.split(/[\s,]+/).filter(Boolean),ids=toks.map(parseId);
-  if(ids.every(Boolean)){results=null;addIds(ids);$('url').value='';return}
+  if(ids.every(Boolean)){results=null;reportAdd(addIds(ids));$('url').value='';return}
   results=null;addRecent(v);search(v);
+}
+var toastT=null;
+function toast(t){
+  var e=$('toast');e.textContent=t;e.hidden=false;
+  requestAnimationFrame(function(){e.classList.add('show')});
+  clearTimeout(toastT);
+  toastT=setTimeout(function(){e.classList.remove('show');setTimeout(function(){if(!e.classList.contains('show'))e.hidden=true},200)},2600);
+}
+function indexOfId(id){var q=L().q;for(var i=0;i<q.length;i++)if(q[i].id===id)return i;return-1}
+function placeNext(tr,jump){
+  var l=L(),i=indexOfId(tr.id),cur=l.q[l.cur],it;
+  if(i>-1&&i===l.cur){toast('Already playing');return}
+  if(l.cur<0)jump=true;
+  if(i>-1){
+    if(jump){play(i);toast('Playing now');return}
+    it=l.q.splice(i,1)[0];
+  }else{it={id:tr.id,title:tr.title,by:tr.by};sessAdded++}
+  var ci=cur?l.q.indexOf(cur):-1,pos=ci<0?l.q.length:ci+1;
+  l.q.splice(pos,0,it);
+  l.cur=cur?l.q.indexOf(cur):-1;
+  save();
+  if(jump)play(pos);else render();
+  toast(jump?'Playing now':'Playing next');
 }
 
 /* ---- render ---- */
@@ -99,10 +163,10 @@ function render(){
   var l=L();
   if(document.activeElement!==$('plname'))$('plname').value=l.name;
   renderDD();
-  var ul=$('list');ul.innerHTML='';
+  var ul=$('list'),keep=(results&&ul._src===results)?ul.scrollTop:0;ul.innerHTML='';ul._src=results;
   var src=results||l.q;
-  $('hd').textContent=results?(results.hdr||'Search results'):'Queue · '+l.q.length+(l.q.length===1?' track':' tracks');
-  $('back').style.display=results?'inline':'none';
+  $('hd').textContent=results?((results.hdr||'Search results')+(!results.hdr&&sessAdded?' · '+sessAdded+' added':'')):'Queue · '+l.q.length+(l.q.length===1?' track':' tracks');
+  $('back').style.display=results?'inline':'none';$('back').textContent='← Queue ('+l.q.length+')';
   if(!src.length){
     var h=document.createElement('div');h.className='hint';
     if(results)h.textContent='No results';
@@ -121,9 +185,22 @@ function render(){
     var by=document.createElement('span');by.className='by';by.textContent=it.by||'';
     tx.append(t,by);
     if(results){
-      var b=document.createElement('button');b.textContent=it.pl?'↓':'+';b.className='ib';b.style.cssText='width:30px;height:30px;flex:none';
-      li.append(im,tx,b);
-      li.onclick=function(){if(it.pl){importMine(it);return}addItems([{id:it.id,title:it.title,by:it.by}]);msg('Added: '+it.title.slice(0,40))};
+      var dup=!it.pl&&indexOfId(it.id)>-1;
+      var b=document.createElement('button');b.className='ib rb-add'+(dup?' ok':'');b.textContent=it.pl?'↓':(dup?'✓':'+');
+      b.title=dup?'Already in this playlist':(it.pl?'Import this playlist':'Add to the end of the playlist');
+      if(it.pl)li.append(im,tx,b);
+      else{
+        var ra=document.createElement('span');ra.className='racts';
+        [['Play now',true],['Next',false]].forEach(function(a){
+          var x=document.createElement('button');x.className='rb';x.textContent=a[0];x.title=a[1]?'Play now':'Play next';
+          x.onclick=function(e){e.stopPropagation();placeNext({id:it.id,title:it.title,by:it.by},a[1])};ra.appendChild(x)});
+        li.append(im,tx,ra,b);
+      }
+      li.onclick=function(){
+        if(it.pl){importMine(it);return}
+        if(indexOfId(it.id)>-1){toast('Already in this playlist');return}
+        sessAdded++;addItems([{id:it.id,title:it.title,by:it.by}]);
+      };
     }else{
       var g=document.createElement('span');g.className='grip';g.textContent='⠿';
       var n=document.createElement('span');n.className='n';n.textContent=isCur?'▶':i+1;
@@ -140,6 +217,7 @@ function render(){
     }
     ul.appendChild(li);
   });
+  if(keep)ul.scrollTop=keep;
   var c=ul.querySelector('.cur');if(c)c.scrollIntoView({block:'nearest',behavior:'smooth'});
   var it=l.q[l.cur];
   $('title').textContent=it?it.title:'—';
@@ -182,7 +260,7 @@ function onState(e){
   if(e.data===1&&it)mediaSession(it);
   if(e.data===1){try{player.unloadModule('captions');player.unloadModule('cc')}catch(x){}}
   if(e.data===1&&it){var d=player.getVideoData();
-    if(d.title&&(!it.by||it.title.indexOf('Loading')===0||it.title.indexOf('Video ')===0)){it.title=d.title;it.by=d.author||it.by;save();render()}}
+    if(d.title&&(it.tmp||!it.by)){it.title=d.title;it.by=d.author||it.by;delete it.tmp;save();render()}}
   if(e.data===0){if(repeat&&l.q.length===1){player.seekTo(0);player.playVideo()}else next()}
 }
 setInterval(function(){
@@ -229,10 +307,21 @@ function pick(id){
 
 /* ---- help guide ---- */
 var HELP=[
-{t:'Add a song',x:'Type a song name in the box on the right, or paste a YouTube link, then press Add. Search results appear in the list below, so click one to add it to your playlist.',i:`<svg viewBox="0 0 400 190"><rect class="a" x="30" y="22" width="270" height="34" rx="10"/><text x="44" y="43">lofi hip hop, or paste a link…</text><rect class="o" x="310" y="22" width="60" height="34" rx="10"/><text class="d" x="340" y="43" text-anchor="middle">Add</text>
-<rect class="a" x="30" y="76" width="340" height="44" rx="10"/><rect class="o" x="30" y="86" width="3" height="24" rx="1.5"/><rect class="l" x="46" y="84" width="40" height="28" rx="5"/><text class="t" x="98" y="97" style="font-size:12px;font-weight:700">Song title</text><text class="s" x="98" y="110">Artist</text><text class="s" x="350" y="102" text-anchor="end">▶</text>
-<rect class="a" x="30" y="128" width="340" height="44" rx="10" style="opacity:.6"/><rect class="l" x="46" y="136" width="40" height="28" rx="5"/><text x="98" y="149" style="font-size:12px">Another song</text><text class="s" x="98" y="162">Artist</text></svg>`},
-{t:'Import a public playlist',x:'Paste a YouTube playlist link (the one containing list=) into the same box. Occra imports up to 300 tracks into your current playlist. This works for public and unlisted playlists.',i:`<svg viewBox="0 0 400 190"><rect class="a" x="30" y="22" width="270" height="34" rx="10"/><text x="44" y="43" style="font-size:10.5px">youtube.com/playlist?list=PLxxxxxxxx</text><rect class="o" x="310" y="22" width="60" height="34" rx="10"/><text class="d" x="340" y="43" text-anchor="middle">Add</text>
+{t:'Search and add',x:'Type in the box on the right and suggestions appear as you type. Pick one, or press Enter, to see results, then click a song to add it. Hover over a result to Play now or play it Next.',i:`<svg viewBox="0 0 400 190"><rect class="a" x="30" y="10" width="270" height="32" rx="10" style="stroke:var(--o)"/><text class="t" x="44" y="30" style="font-size:12px">lofi</text><rect class="o" x="68" y="21" width="1.5" height="13"/><rect class="o" x="310" y="10" width="60" height="32" rx="10"/><text class="d" x="340" y="30" text-anchor="middle">Add</text>
+<rect class="a" x="30" y="48" width="270" height="78" rx="10"/>
+<circle class="sm" cx="46" cy="65" r="3.5" style="stroke-width:1.5"/><path class="sm" d="M49 68l3 3" style="stroke-width:1.5"/><text class="t" x="62" y="69" style="font-size:11.5px">Search for “lofi”</text>
+<rect class="l" x="36" y="77" width="258" height="22" rx="6" style="opacity:.55"/><circle class="sm" cx="46" cy="88" r="3.5" style="stroke-width:1.5"/><path class="sm" d="M49 91l3 3" style="stroke-width:1.5"/><text x="62" y="92" style="font-size:11.5px;fill:var(--mu)">lofi <tspan style="fill:var(--w);font-weight:700">hip hop</tspan></text>
+<circle class="sm" cx="46" cy="110" r="3.5" style="stroke-width:1.5"/><path class="sm" d="M49 113l3 3" style="stroke-width:1.5"/><text x="62" y="114" style="font-size:11.5px;fill:var(--mu)">lofi <tspan style="fill:var(--w);font-weight:700">girl</tspan></text>
+<rect class="a" x="30" y="136" width="340" height="44" rx="10"/><rect class="l" x="42" y="144" width="36" height="28" rx="5"/><text class="t" x="90" y="156" style="font-size:12px;font-weight:700">Result title</text><text class="s" x="90" y="169">Artist</text>
+<rect class="l" x="200" y="148" width="58" height="20" rx="6"/><text x="229" y="162" text-anchor="middle" style="font-size:9.5px;font-weight:700;fill:var(--w)">Play now</text><rect class="l" x="262" y="148" width="40" height="20" rx="6"/><text x="282" y="162" text-anchor="middle" style="font-size:9.5px;font-weight:700;fill:var(--w)">Next</text>
+<rect class="so" x="332" y="147" width="26" height="22" rx="7" style="fill:var(--o-soft)"/><text x="345" y="162" text-anchor="middle" style="fill:var(--o);font-size:12px">✓</text></svg>`},
+{t:'Paste or drag a link',x:'Copy a YouTube link and press Ctrl+V anywhere on the page, or drag a link into the window. The video is added to your current playlist, and several links at once are fine.',i:`<svg viewBox="0 0 400 190"><rect class="sd" x="20" y="14" width="360" height="162" rx="18"/>
+<rect class="a" x="106" y="30" width="188" height="24" rx="12"/><text x="200" y="46" text-anchor="middle" style="font-size:10px">youtu.be/dQw4w9WgXcQ</text>
+<path class="so" d="M200 60v14m-5-5l5 5 5-5"/>
+<text class="t" x="200" y="100" text-anchor="middle" style="font-size:13px;font-weight:700">Drop a YouTube link to add it</text>
+<text class="s" x="200" y="118" text-anchor="middle">or paste it anywhere on the page</text>
+<rect class="a" x="160" y="130" width="38" height="24" rx="7"/><text class="t" x="179" y="146" text-anchor="middle" style="font-size:10.5px">Ctrl</text><text x="208" y="146" text-anchor="middle" style="font-size:12px">+</text><rect class="a" x="218" y="130" width="26" height="24" rx="7"/><text class="t" x="231" y="146" text-anchor="middle" style="font-size:11px;font-weight:700">V</text></svg>`},
+{t:'Import a public playlist',x:'Paste or drag a YouTube playlist link (the page whose address contains /playlist?list=) and Occra imports up to 300 tracks into your current playlist. This works for public and unlisted playlists.',i:`<svg viewBox="0 0 400 190"><rect class="a" x="30" y="22" width="270" height="34" rx="10"/><text x="44" y="43" style="font-size:10.5px">youtube.com/playlist?list=PLxxxxxxxx</text><rect class="o" x="310" y="22" width="60" height="34" rx="10"/><text class="d" x="340" y="43" text-anchor="middle">Add</text>
 <path class="so" d="M200 62v14m-5-5l5 5 5-5"/>
 <rect class="a" x="30" y="86" width="340" height="14" rx="6"/><rect class="a" x="30" y="106" width="340" height="14" rx="6" style="opacity:.8"/><rect class="a" x="30" y="126" width="340" height="14" rx="6" style="opacity:.6"/><rect class="a" x="30" y="146" width="340" height="14" rx="6" style="opacity:.4"/>
 <text class="s" x="370" y="176" text-anchor="end">public &amp; unlisted · up to 300 tracks</text></svg>`},
@@ -244,7 +333,7 @@ var HELP=[
 <rect class="a" x="30" y="62" width="340" height="32" rx="9"/><path class="dots" d="M42 70v16m6-16v16"/><text x="64" y="82" style="font-size:12px">Track one</text>
 <rect class="a" x="38" y="98" width="340" height="32" rx="9" style="fill:var(--bg)"/><rect x="38" y="98" width="340" height="32" rx="9" class="sd"/><path class="dots" d="M50 106v16m6-16v16"/><text class="t" x="72" y="118" style="font-size:12px">Track two (dragging)</text>
 <rect class="a" x="30" y="134" width="340" height="32" rx="9"/><path class="dots" d="M42 142v16m6-16v16"/><text x="64" y="154" style="font-size:12px">Track three</text><text x="310" y="154" style="font-size:11px">▲</text><text x="328" y="154" style="font-size:11px">▼</text><text x="346" y="154" style="font-size:11px">✕</text></svg>`},
-{t:'Video mode & shortcuts',x:'Video mode hides the playlist and gives the video the whole screen. Press V to toggle it, Space to play or pause, Esc to leave video mode, and ? to open this guide.',i:`<svg viewBox="0 0 400 190"><rect class="a" x="22" y="24" width="248" height="140" rx="9"/><path class="m" d="M132 78l32 16-32 16z"/><rect class="l" x="22" y="172" width="248" height="3" rx="1.5"/><rect class="o" x="22" y="172" width="90" height="3" rx="1.5"/>
+{t:'Video mode & shortcuts',x:'Video mode hides the playlist and gives the video the whole screen. Press V to toggle it, Space to play or pause, Esc to leave video mode, and ? to open this guide. Pasting and dragging links still works there.',i:`<svg viewBox="0 0 400 190"><rect class="a" x="22" y="24" width="248" height="140" rx="9"/><path class="m" d="M132 78l32 16-32 16z"/><rect class="l" x="22" y="172" width="248" height="3" rx="1.5"/><rect class="o" x="22" y="172" width="90" height="3" rx="1.5"/>
 <path class="l" d="M284 24v152" stroke="var(--ln)" stroke-width="1"/><circle class="o" cx="338" cy="70" r="17"/><path d="M333 62l12 8-12 8z" style="fill:var(--bg)"/><circle class="a" cx="300" cy="70" r="9"/><circle class="a" cx="376" cy="70" r="9"/><rect class="l" x="298" y="102" width="82" height="3" rx="1.5"/><rect class="w" x="298" y="102" width="56" height="3" rx="1.5"/>
 <rect class="a" x="298" y="126" width="22" height="22" rx="6"/><text class="t" x="309" y="141" text-anchor="middle" style="font-weight:700">V</text><rect class="a" x="326" y="126" width="38" height="22" rx="6"/><text class="t" x="345" y="141" text-anchor="middle" style="font-size:10px">Space</text><rect class="a" x="298" y="154" width="30" height="22" rx="6"/><text class="t" x="313" y="169" text-anchor="middle" style="font-size:10px">Esc</text></svg>`}
 ],hi=0;
@@ -326,8 +415,10 @@ function onType(){
 /* ---- UI ---- */
 var vmode=false;
 try{vmode=localStorage.getItem('occra_vmode')==='1'}catch(e){}
+var wantV=vmode;   // the mode the user asked for (vmode itself only changes once a transition's update callback runs)
 var vtBusy=null;
 function setMode(v,anim){
+  wantV=v;
   function apply(){
     vmode=v;document.body.classList.toggle('vmode',v);
     $('vm').querySelector('span').textContent=v?'Show playlist':'Video mode';
@@ -339,15 +430,39 @@ function setMode(v,anim){
   var root=document.documentElement,t;
   root.classList.add('vt');
   t=vtBusy=document.startViewTransition(apply);
+  t.ready.catch(function(){});t.updateCallbackDone.catch(function(){});
   function done(){if(vtBusy===t){vtBusy=null;root.classList.remove('vt')}}
   t.finished.then(done,done);
 }
 
 $('go').onclick=submit;
-$('vm').onclick=function(){setMode(!vmode,true)};
+$('vm').onclick=function(){setMode(!wantV,true)};
 $('hb').onclick=openHelp;$('hClose').onclick=closeHelp;$('hDone').onclick=closeHelp;
 $('hPrev').onclick=function(){helpGo(-1)};$('hNext').onclick=function(){helpGo(1)};
 $('help').onclick=function(e){if(e.target===$('help'))closeHelp()};
+/* paste a link anywhere / drop a link onto the window */
+function clipText(e){var d=e.clipboardData||window.clipboardData;return d?d.getData('text'):''}
+$('url').addEventListener('paste',function(e){
+  var t=clipText(e),lk=extractLinks(t);
+  if((lk.vids.length||lk.pls.length)&&!t.replace(LINKRE,'').replace(/[\s,]+/g,'').length){e.preventDefault();hideSug();ingest(t);$('url').value=''}
+});
+document.addEventListener('paste',function(e){
+  var tg=e.target;
+  if(tg&&(tg.tagName==='INPUT'||tg.tagName==='TEXTAREA'||tg.isContentEditable))return;
+  if(!$('help').hidden||!$('modal').hidden)return;
+  var t=clipText(e);if(!t)return;
+  e.preventDefault();ingest(t);
+});
+var dropDepth=0;
+function extDrag(e){var ty=e.dataTransfer&&e.dataTransfer.types;return dragFrom<0&&!!ty&&[].some.call(ty,function(x){return x==='text/uri-list'||x==='text/plain'||x==='text/x-moz-url'})}
+document.addEventListener('dragenter',function(e){if(!extDrag(e))return;dropDepth++;$('dropzone').hidden=false});
+document.addEventListener('dragover',function(e){if(!extDrag(e))return;e.preventDefault();e.dataTransfer.dropEffect='copy'});
+document.addEventListener('dragleave',function(e){if(!extDrag(e))return;dropDepth=Math.max(0,dropDepth-1);if(!dropDepth||!e.relatedTarget){dropDepth=0;$('dropzone').hidden=true}});
+document.addEventListener('drop',function(e){
+  if(!extDrag(e))return;
+  e.preventDefault();dropDepth=0;$('dropzone').hidden=true;
+  var dt=e.dataTransfer;ingest(dt.getData('text/uri-list')||dt.getData('text/x-moz-url')||dt.getData('text/plain'));
+});
 $('mine').onclick=function(){signIn(showMine)};
 $('url').oninput=onType;
 $('url').onfocus=onType;
@@ -404,10 +519,11 @@ $('dl').onclick=function(){
 document.addEventListener('keydown',function(e){
   if(!$('help').hidden){if(e.key==='ArrowRight'){e.preventDefault();helpGo(1)}else if(e.key==='ArrowLeft'){e.preventDefault();helpGo(-1)}else if(e.key==='Escape'){e.preventDefault();closeHelp()}return}
   if(!$('modal').hidden||e.target.tagName==='INPUT'||e.target.closest('#dd'))return;if(e.code==='Space'){e.preventDefault();$('pp').click()}
-  else if(e.key==='v'||e.key==='V'){setMode(!vmode,true)}
-  else if(e.key==='Escape'&&vmode){setMode(false,true)}
+  else if(e.key==='v'||e.key==='V'){setMode(!wantV,true)}
+  else if(e.key==='Escape'&&wantV){setMode(false,true)}
   else if(e.key==='?'){openHelp()}});
 setMode(vmode);
+(function(){var old=[];S.lists.forEach(function(l){l.q.forEach(function(it){var t=it.title||'';if(it.tmp||/^Video [\w-]{11}$/.test(t)||t.indexOf('Loading')===0){it.tmp=true;old.push(it)}})});resolveTitles(old)})();
 render();
 try{if(!localStorage.getItem('occra_help'))setTimeout(openHelp,700)}catch(e){}
 })();

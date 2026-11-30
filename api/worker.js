@@ -2,10 +2,14 @@
 // so a shared daily quota (10,000 units; each search = 100) goes much further.
 export default {
   async fetch(req, env, ctx) {
-    const origin = env.ALLOWED_ORIGIN || '*';
+    // ALLOWED_ORIGIN: "*" or a comma-separated list, e.g. "https://occra.pages.dev,http://localhost:8000"
+    const allowed = (env.ALLOWED_ORIGIN || '*').split(',').map(x => x.trim()).filter(Boolean);
+    const reqOrigin = req.headers.get('Origin');
+    const open = allowed.includes('*');
+    const origin = open ? '*' : (allowed.includes(reqOrigin) ? reqOrigin : allowed[0]);
     const cors = { 'Access-Control-Allow-Origin': origin, 'Vary': 'Origin' };
     if (req.method === 'OPTIONS') return new Response(null, { headers: { ...cors, 'Access-Control-Allow-Methods': 'GET' } });
-    if (origin !== '*' && req.headers.get('Origin') && req.headers.get('Origin') !== origin)
+    if (!open && reqOrigin && !allowed.includes(reqOrigin))
       return json({ error: { message: 'Origin not allowed' } }, 403, cors);
 
     const url = new URL(req.url), p = url.searchParams;
@@ -26,6 +30,13 @@ export default {
         items: (d.items || []).filter(x => x.snippet.resourceId && !/^(Private|Deleted) video$/.test(x.snippet.title))
           .map(x => ({ id: x.snippet.resourceId.videoId, title: x.snippet.title, by: (x.snippet.videoOwnerChannelTitle || '').replace(' - Topic', '') }))
       });
+    } else if (url.pathname === '/videos') {
+      // Titles + channel names for up to 50 video IDs in one call (about 1 quota unit), so Occra doesn't depend on third-party title services.
+      const ids = [...new Set((p.get('ids') || '').split(',').map(x => x.trim()).filter(x => /^[\w-]{11}$/.test(x)))].slice(0, 50).sort();
+      if (!ids.length) return json({ items: [] }, 200, cors);
+      api = 'videos?part=snippet&id=' + ids.join(',');
+      ttl = 86400; cacheKey = 'v:' + ids.join(',');
+      shape = d => ({ items: (d.items || []).map(x => ({ id: x.id, title: x.snippet.title, by: (x.snippet.channelTitle || '').replace(' - Topic', '') })) });
     } else if (url.pathname === '/suggest') {
       // Unofficial Google/YouTube autocomplete endpoint (no key, no quota). If it ever breaks, Occra just loses the suggestions.
       const q = (p.get('q') || '').trim().toLowerCase().slice(0, 60);
